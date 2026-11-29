@@ -45,7 +45,7 @@ export async function fetchGameRequirements(gameName) {
 }
 
 export async function saveLocalProfile(profileData) {
-    const response = await fetch(`${BASE}/api/save_build`, {
+    const response = await fetch(`${BASE}/api/save-build`, {
         method: "POST",
         headers: {
             "Content-Type": "application/json"

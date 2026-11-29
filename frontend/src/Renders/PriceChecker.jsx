@@ -1,4 +1,12 @@
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
+
+const QUICK_SEARCHES = [
+  { label: "RTX 4080 Super", query: "RTX 4080 Super", cat: "gpu" },
+  { label: "RX 7900 XTX", query: "RX 7900 XTX", cat: "gpu" },
+  { label: "i7-14700K", query: "i7-14700K", cat: "cpu" },
+  { label: "32GB DDR5", query: "DDR5 32GB", cat: "ram" },
+  { label: "850W PSU", query: "850W", cat: "psu" },
+];
 
 export default function PriceChecker({ scannedData, pricing }) {
   const [savedBuilds, setSavedBuilds] = useState([]);
@@ -13,6 +21,7 @@ export default function PriceChecker({ scannedData, pricing }) {
 
   const [saveToast, setSaveToast] = useState("");
   const [budget] = useState(() => Number(localStorage.getItem("nextspec_budget")) || 500);
+  const didInitialSearch = useRef(false);
 
   const cpuName = scannedData?.cpu?.name || "Intel Core i7-12700K";
   const gpuName = scannedData?.gpu?.name || "NVIDIA GeForce RTX 4070";
@@ -34,7 +43,6 @@ export default function PriceChecker({ scannedData, pricing }) {
   const loadRecommendedParts = useCallback(async () => {
     setLoadingRecs(true);
     try {
-      // 1. Fetch bottleneck-specific DB recommendations
       const recRes = await fetch(
         `http://localhost:8080/api/quick-upgrades?budget=${budget}&bottleneck=${encodeURIComponent(bottleneck)}&cpu=${encodeURIComponent(cpuName)}&gpu=${encodeURIComponent(gpuName)}`
       );
@@ -43,16 +51,15 @@ export default function PriceChecker({ scannedData, pricing }) {
       if (recData.success && recData.recommendations?.length > 0) {
         setRecommendedParts(recData.recommendations);
       } else {
-        // 2. For optimal rigs, show top higher-scoring next-tier upgrades from the enriched DB catalog
         const catRes = await fetch(
           `http://localhost:8080/api/catalog?cpu=${encodeURIComponent(cpuName)}&gpu=${encodeURIComponent(gpuName)}`
         );
         const catData = await catRes.json();
         if (catData.success) {
           const nextTier = catData.catalog
-            .filter((item) => item.is_upgrade)
-            .sort((a, b) => a.price - b.price)
-            .slice(0, 3);
+          .filter((item) => item.is_upgrade && ["cpu", "gpu"].includes(item.type))
+          .sort((a, b) => a.price - b.price)
+          .slice(0, 3);
           setRecommendedParts(nextTier);
         }
       }
@@ -63,6 +70,28 @@ export default function PriceChecker({ scannedData, pricing }) {
     }
   }, [budget, bottleneck, cpuName, gpuName]);
 
+  const executeSearch = useCallback(async (queryToRun, catToRun = "all") => {
+    if (!queryToRun.trim()) return;
+    setSearchQuery(queryToRun);
+    setCategory(catToRun);
+    setSearching(true);
+    setHasSearched(true);
+
+    try {
+      const res = await fetch(
+        `http://localhost:8080/api/parts/search?q=${encodeURIComponent(queryToRun)}&category=${catToRun}`
+      );
+      const data = await res.json();
+      if (data.success) {
+        setSearchResults(data.results);
+      }
+    } catch {
+      setSearchResults([]);
+    } finally {
+      setSearching(false);
+    }
+  }, []);
+
   useEffect(() => {
     loadSavedBuilds();
   }, [loadSavedBuilds]);
@@ -72,6 +101,14 @@ export default function PriceChecker({ scannedData, pricing }) {
       loadRecommendedParts();
     }
   }, [scannedData, loadRecommendedParts]);
+
+  // Pre-populate eBay + Neon DB market search on first load
+  useEffect(() => {
+    if (!didInitialSearch.current) {
+      didInitialSearch.current = true;
+      executeSearch("RTX 4070", "gpu");
+    }
+  }, [executeSearch]);
 
   const handleSavePartToBuild = async (partName, partCategory, partPrice, gainPct = 0) => {
     const isCpu = String(partCategory).toLowerCase() === "cpu";
@@ -120,35 +157,14 @@ export default function PriceChecker({ scannedData, pricing }) {
     }
   };
 
-  const executeSearch = async (queryToRun, catToRun = category) => {
-    if (!queryToRun.trim()) return;
-    setSearchQuery(queryToRun);
-    setSearching(true);
-    setHasSearched(true);
-
-    try {
-      const res = await fetch(
-        `http://localhost:8080/api/parts/search?q=${encodeURIComponent(queryToRun)}&category=${catToRun}`
-      );
-      const data = await res.json();
-      if (data.success) {
-        setSearchResults(data.results);
-      }
-    } catch {
-      setSearchResults([]);
-    } finally {
-      setSearching(false);
-    }
-  };
-
   return (
     <div style={{ padding: "20px", color: "var(--text-main)", maxWidth: "1150px", margin: "0 auto" }}>
       {/* Header */}
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-end", marginBottom: "20px" }}>
         <div>
-          <h2 style={{ color: "var(--accent-cyan)", margin: "0 0 5px 0" }}>Saved Builds & Component Price Checker</h2>
+          <h2 style={{ color: "var(--accent-cyan)", margin: "0 0 5px 0" }}>Saved Builds & Live eBay Price Checker</h2>
           <p style={{ color: "var(--text-muted)", margin: 0, fontSize: "14px" }}>
-            Compare saved PC builds, inspect database-recommended upgrades, or search individual parts.
+            Matches Neon DB benchmark parts against live eBay API market pricing and manages saved builds.
           </p>
         </div>
         <div style={{ textAlign: "right" }}>
@@ -172,7 +188,7 @@ export default function PriceChecker({ scannedData, pricing }) {
         </div>
       )}
 
-      {/* 1. SAVED BUILDS & SAVED UPGRADE PARTS (AUTO-LOADED FROM PC) */}
+      {/* 1. SAVED BUILDS ON THIS PC */}
       <div style={{ marginBottom: "28px" }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "12px" }}>
           <h3 style={{ color: "#fff", fontSize: "16px", margin: 0 }}>
@@ -247,7 +263,7 @@ export default function PriceChecker({ scannedData, pricing }) {
                     rel="noreferrer"
                     style={{ fontSize: "12px", color: "var(--accent-cyan)", textDecoration: "none", fontWeight: "bold" }}
                   >
-                    Compare Prices →
+                    Compare on eBay →
                   </a>
                 </div>
               </div>
@@ -269,7 +285,7 @@ export default function PriceChecker({ scannedData, pricing }) {
         </h3>
 
         {loadingRecs ? (
-          <p style={{ color: "var(--text-muted)" }}>Calculating benchmark gains and database pricing...</p>
+          <p style={{ color: "var(--text-muted)" }}>Calculating benchmark gains and live eBay pricing...</p>
         ) : recommendedParts.length > 0 ? (
           <div style={{ display: "grid", gap: "15px", gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))" }}>
             {recommendedParts.map((part, idx) => (
@@ -298,9 +314,23 @@ export default function PriceChecker({ scannedData, pricing }) {
                     }}>
                       {String(part.type || "GPU").toUpperCase()}
                     </span>
-                    <span style={{ fontSize: "18px", fontWeight: "bold", color: "#fff" }}>
-                      ${Number(part.price).toFixed(2)}
-                    </span>
+                    <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                      {part.is_live !== undefined && (
+                        <span style={{
+                          fontSize: "10px",
+                          padding: "2px 6px",
+                          borderRadius: "4px",
+                          background: part.is_live ? "rgba(68,255,68,0.15)" : "rgba(255,255,255,0.08)",
+                          color: part.is_live ? "#44ff44" : "var(--text-muted)",
+                          fontWeight: "600"
+                        }}>
+                          {part.is_live ? "Live eBay" : "DB Ref"}
+                        </span>
+                      )}
+                      <span style={{ fontSize: "18px", fontWeight: "bold", color: "#fff" }}>
+                        ${Number(part.price).toFixed(2)}
+                      </span>
+                    </div>
                   </div>
 
                   <h4 style={{ margin: "6px 0 8px 0", color: "#fff", fontSize: "15px" }}>{part.name}</h4>
@@ -333,6 +363,22 @@ export default function PriceChecker({ scannedData, pricing }) {
                   >
                     Save to Build
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => executeSearch(part.name, part.type || "gpu")}
+                    style={{
+                      padding: "9px 11px",
+                      background: "rgba(59, 130, 246, 0.15)",
+                      color: "var(--accent-blue)",
+                      border: "1px solid var(--accent-blue)",
+                      borderRadius: "6px",
+                      fontSize: "12px",
+                      fontWeight: "bold",
+                      cursor: "pointer"
+                    }}
+                  >
+                    Match eBay
+                  </button>
                   <a
                     href={`https://www.ebay.com/sch/i.html?_nkw=${encodeURIComponent(part.name)}`}
                     target="_blank"
@@ -361,11 +407,34 @@ export default function PriceChecker({ scannedData, pricing }) {
         )}
       </div>
 
-      {/* 3. OPTIONAL MANUAL COMPONENT SEARCH */}
+      {/* 3. DATABASE + LIVE EBAY API COMPONENT MATCHER */}
       <div className="panel" style={{ background: "var(--bg-panel)", padding: "20px", border: "1px solid var(--border-light)" }}>
-        <div style={{ fontSize: "14px", fontWeight: "bold", color: "#fff", marginBottom: "10px" }}>
-          Search Additional Components (Optional)
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "8px", marginBottom: "10px" }}>
+          <div style={{ fontSize: "14px", fontWeight: "bold", color: "#fff" }}>
+            Database & Live eBay Market Matcher
+          </div>
+          <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
+            {QUICK_SEARCHES.map((qs, idx) => (
+              <button
+                key={idx}
+                type="button"
+                onClick={() => executeSearch(qs.query, qs.cat)}
+                style={{
+                  padding: "4px 9px",
+                  background: "rgba(6, 182, 212, 0.12)",
+                  border: "1px solid rgba(6, 182, 212, 0.35)",
+                  color: "var(--accent-cyan)",
+                  borderRadius: "12px",
+                  fontSize: "11px",
+                  cursor: "pointer"
+                }}
+              >
+                {qs.label}
+              </button>
+            ))}
+          </div>
         </div>
+
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -392,13 +461,14 @@ export default function PriceChecker({ scannedData, pricing }) {
             <option value="cpu">CPUs</option>
             <option value="ram">RAM</option>
             <option value="psu">PSUs</option>
+            <option value="motherboard">Motherboards</option>
           </select>
 
           <input
             type="search"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search any CPU, GPU, RAM, or PSU in database..."
+            placeholder="Search any CPU, GPU, RAM, PSU, or Motherboard in Neon DB + eBay API..."
             style={{
               flex: 1,
               minWidth: "220px",
@@ -423,7 +493,7 @@ export default function PriceChecker({ scannedData, pricing }) {
               cursor: "pointer"
             }}
           >
-            {searching ? "Searching..." : "Search"}
+            {searching ? "Matching eBay..." : "Search"}
           </button>
         </form>
 
@@ -432,31 +502,104 @@ export default function PriceChecker({ scannedData, pricing }) {
             {searchResults.length > 0 ? (
               searchResults.map((part, idx) => (
                 <div key={idx} style={{ padding: "14px", background: "rgba(7, 11, 20, 0.65)", borderRadius: "6px", border: "1px solid var(--border-light)" }}>
-                  <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "6px" }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "6px" }}>
                     <span style={{ fontSize: "11px", color: "var(--accent-cyan)", fontWeight: "bold" }}>{part.category}</span>
-                    <span style={{ fontWeight: "bold", color: "#fff" }}>
-                      {part.price != null ? `$${Number(part.price).toFixed(2)}` : "N/A"}
-                    </span>
+                    <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                      <span
+                        style={{
+                          fontSize: "10px",
+                          padding: "2px 6px",
+                          borderRadius: "4px",
+                          background: part.is_live ? "rgba(68, 255, 68, 0.15)" : "rgba(255, 255, 255, 0.08)",
+                          color: part.is_live ? "#44ff44" : "var(--text-muted)",
+                          fontWeight: "600"
+                        }}
+                      >
+                        {part.is_live ? "Live eBay" : "DB Cached"}
+                      </span>
+                      <span style={{ fontWeight: "bold", color: "#fff" }}>
+                        {part.price != null ? `$${Number(part.price).toFixed(2)}` : "N/A"}
+                      </span>
+                    </div>
                   </div>
-                  <div style={{ fontWeight: "bold", fontSize: "14px", color: "#fff", marginBottom: "6px" }}>{part.name}</div>
-                  <div style={{ fontSize: "12px", color: "#44ff44", marginBottom: "10px" }}>{part.benchmark}</div>
-                  <button
-                    type="button"
-                    onClick={() => handleSavePartToBuild(part.name, part.category, part.price || 0, 0)}
-                    style={{
-                      width: "100%",
-                      padding: "7px",
-                      background: "rgba(6, 182, 212, 0.2)",
-                      border: "1px solid var(--accent-cyan)",
-                      color: "var(--accent-cyan)",
-                      borderRadius: "4px",
-                      fontSize: "12px",
-                      fontWeight: "bold",
-                      cursor: "pointer"
-                    }}
-                  >
-                    + Save Part to Build
-                  </button>
+                  <div style={{ fontWeight: "bold", fontSize: "14px", color: "#fff", marginBottom: "4px" }}>{part.name}</div>
+                  <div style={{ fontSize: "12px", color: "#44ff44", marginBottom: "2px" }}>{part.benchmark}</div>
+                  {part.spec && (
+                    <div style={{ fontSize: "11px", color: "var(--text-muted)", marginBottom: "10px" }}>{part.spec}</div>
+                  )}
+                  {part.compatibility && (
+                    <div
+                      style={{
+                        marginBottom: "10px",
+                        padding: "6px 8px",
+                        borderRadius: "5px",
+                        fontSize: "11px",
+                        background:
+                          part.compatibility.status === "incompatible"
+                            ? "rgba(255, 68, 68, 0.14)"
+                            : part.compatibility.status === "warning"
+                            ? "rgba(255, 170, 0, 0.14)"
+                            : "rgba(68, 255, 68, 0.12)",
+                        border:
+                          part.compatibility.status === "incompatible"
+                            ? "1px solid rgba(255, 68, 68, 0.45)"
+                            : part.compatibility.status === "warning"
+                            ? "1px solid rgba(255, 170, 0, 0.45)"
+                            : "1px solid rgba(68, 255, 68, 0.35)",
+                        color:
+                          part.compatibility.status === "incompatible"
+                            ? "#ff5555"
+                            : part.compatibility.status === "warning"
+                            ? "#ffbb33"
+                            : "#44ff44",
+                      }}
+                    >
+                      <strong>
+                        {part.compatibility.status === "incompatible"
+                          ? "✕ "
+                          : part.compatibility.status === "warning"
+                          ? "⚠ "
+                          : "✓ "}
+                        {part.compatibility.label}:
+                      </strong>{" "}
+                      <span style={{ color: "#e2e8f0" }}>{part.compatibility.reason}</span>
+                    </div>
+                  )}
+                  <div style={{ display: "flex", gap: "8px" }}>
+                    <button
+                      type="button"
+                      onClick={() => handleSavePartToBuild(part.name, part.category, part.price || 0, 0)}
+                      style={{
+                        flex: 1,
+                        padding: "7px",
+                        background: "rgba(6, 182, 212, 0.2)",
+                        border: "1px solid var(--accent-cyan)",
+                        color: "var(--accent-cyan)",
+                        borderRadius: "4px",
+                        fontSize: "12px",
+                        fontWeight: "bold",
+                        cursor: "pointer"
+                      }}
+                    >
+                      + Save to Build
+                    </button>
+                    <a
+                      href={`https://www.ebay.com/sch/i.html?_nkw=${encodeURIComponent(part.name)}`}
+                      target="_blank"
+                      rel="noreferrer"
+                      style={{
+                        padding: "7px 10px",
+                        background: "rgba(255,255,255,0.05)",
+                        border: "1px solid var(--border-light)",
+                        color: "#fff",
+                        borderRadius: "4px",
+                        fontSize: "12px",
+                        textDecoration: "none"
+                      }}
+                    >
+                      eBay →
+                    </a>
+                  </div>
                 </div>
               ))
             ) : (
