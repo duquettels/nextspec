@@ -18,6 +18,13 @@ echo Starting NextSpec Backend & Frontend...
 start "NextSpec Backend" cmd /k "cd backend && .\venv\Scripts\activate && uvicorn main:app --port 8080"
 start "NextSpec Frontend" cmd /k "cd frontend && npm run dev"
 
+echo Waiting for NextSpec Backend (:8080) to come online...
+:wait_backend
+curl -s http://localhost:8080/ >nul 2>&1
+if "%ERRORLEVEL%" NEQ "0" (
+    timeout /t 1 /nobreak >nul
+    goto wait_backend
+)
+
 echo Launching NextSpec borderless app window...
-timeout /t 3 /nobreak >nul
 start "" chrome --app=http://localhost:5173

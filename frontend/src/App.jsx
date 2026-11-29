@@ -31,34 +31,50 @@ export default function App() {
   };
 
   useEffect(() => {
-    fetchScannedData()
-      .then(json => {
-        setHardware(json.data);
-        setLoading(false);
-        
-        // Laptop CPUs and GPUs are integrated; skip hardware pricing lookup if laptop
-        if (json.data.is_laptop) {
-          setPricingLoading(false);
-          return;
-        }
+    let cancelled = false;
+    let attempt = 0;
 
-        // Asynchronous live pricing lookup (eBay)
-        const target = json.data.analysis?.bottleneck_detected === "CPU" ? "cpu" : "gpu";
-        const ram = { gb: json.data.ram_gb, type: json.data.ram?.type, speed: json.data.ram?.speed_mts };
-        
-        fetchPricing(json.data.cpu.name, json.data.gpu.name, target, ram, json.data.psu_watts)
-          .then(setPricing)
-          .catch((err) => console.error("Error fetching pricing:", err))
-          .finally(() => setPricingLoading(false));
-      })
-      .catch((err) => {
-        console.error("Error fetching hardware data:", err);
-        setError(err.message);
-        setLoading(false);
-        setPricingLoading(false);
-      });
+    const loadScan = () => {
+      fetchScannedData()
+        .then((json) => {
+          if (cancelled) return;
+          setError(null);
+          setHardware(json.data);
+          setLoading(false);
+
+          if (json.data.is_laptop) {
+            setPricingLoading(false);
+            return;
+          }
+
+          const target = json.data.analysis?.bottleneck_detected === "CPU" ? "cpu" : "gpu";
+          const ram = { gb: json.data.ram_gb, type: json.data.ram?.type, speed: json.data.ram?.speed_mts };
+
+          fetchPricing(json.data.cpu.name, json.data.gpu.name, target, ram, json.data.psu_watts)
+            .then(setPricing)
+            .catch((err) => console.error("Error fetching pricing:", err))
+            .finally(() => setPricingLoading(false));
+        })
+        .catch((err) => {
+          if (cancelled) return;
+          if (attempt < 8) {
+            attempt += 1;
+            setTimeout(loadScan, 1500);
+          } else {
+            console.error("Error fetching hardware data:", err);
+            setError(err.message);
+            setLoading(false);
+            setPricingLoading(false);
+          }
+        });
+    };
+
+    loadScan();
+    return () => {
+      cancelled = true;
+    };
   }, []);
-
+  
   // 1. Loading Guard
   if (loading) {
     return (

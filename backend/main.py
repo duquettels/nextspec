@@ -2,6 +2,7 @@ import json
 import os
 import re
 import sys
+import math
 import urllib.request
 from typing import Optional
 
@@ -137,8 +138,11 @@ def find_upgrade(kind: str, current_raw: int, current_name: str, min_gain: float
     if not get_connection:
         return None
     cfg = PART_TABLES[kind]
+    filters = f"{cfg['perf_col']} >= %s AND price IS NOT NULL AND price > 0"
     params: list = [current_raw * min_gain]
-    same_socket = ""
+    if max_budget is not None:
+        filters += " AND price <= %s"
+        params.append(max_budget)
     if kind == "cpu":
         filters += " AND socket = (SELECT socket FROM cpu_benchmarks WHERE cpu_name = %s)"
         params.append(current_name)
@@ -207,6 +211,48 @@ def find_psu(watts: int):
     return {"db_name": row[0], "wattage": row[1], "list_price": float(row[2])}
 
 
+# --- POWER & TDP ESTIMATOR ---
+def estimate_power_requirements(cpu_name: str, gpu_name: str) -> dict:
+    """Estimates peak CPU + GPU + system TDP (W) and recommended PSU wattage (+30% headroom)."""
+    cpu_u = (cpu_name or "").upper()
+    gpu_u = (gpu_name or "").upper()
+
+    gpu_w = 180
+    gpu_map = [
+        ("4090", 450), ("5090", 575), ("4080", 320), ("5080", 360),
+        ("4070 TI", 285), ("4070 SUPER", 220), ("4070", 200), ("5070", 250),
+        ("4060 TI", 165), ("4060", 115), ("3090", 350), ("3080 TI", 350),
+        ("3080", 320), ("3070", 220), ("3060 TI", 200), ("3060", 170),
+        ("7900 XTX", 355), ("7900 XT", 315), ("7800 XT", 263), ("7700 XT", 245),
+        ("7600", 165), ("6800 XT", 300), ("6700 XT", 230), ("6600", 132),
+    ]
+    for key, watts in gpu_map:
+        if key in gpu_u:
+            gpu_w = watts
+            break
+
+    cpu_w = 105
+    if any(k in cpu_u for k in ["I9", "RYZEN 9", "7950", "14900", "13900", "12900"]):
+        cpu_w = 210
+    elif any(k in cpu_u for k in ["I7", "RYZEN 7", "7800X3D", "9800X3D", "14700", "13700", "12700"]):
+        cpu_w = 150
+    elif any(k in cpu_u for k in ["I5", "RYZEN 5", "7600", "14600", "13600", "12600", "12400", "5600"]):
+        cpu_w = 95
+    elif any(k in cpu_u for k in ["I3", "RYZEN 3"]):
+        cpu_w = 65
+
+    system_overhead_w = 75
+    estimated_tdp = cpu_w + gpu_w + system_overhead_w
+    recommended_psu = int(math.ceil((estimated_tdp * 1.30) / 50.0) * 50)
+
+    return {
+        "cpu_tdp_w": cpu_w,
+        "gpu_tdp_w": gpu_w,
+        "estimated_tdp_w": estimated_tdp,
+        "recommended_psu_w": recommended_psu,
+    }
+
+
 # --- LIVE EBAY PRICING ---
 def safe_price(kind: str, part: dict):
     """Fetches live eBay market pricing with fallback to database list pricing."""
@@ -222,24 +268,36 @@ def safe_price(kind: str, part: dict):
 
 # --- BENCHMARK CATALOG & DYNAMIC BOOST CALCULATION ---
 HARDWARE_CATALOG = [
-    {"type": "gpu", "name": "NVIDIA GeForce RTX 4090", "raw_score": 38900, "price": 1599.99},
-    {"type": "gpu", "name": "NVIDIA GeForce RTX 4080 Super", "raw_score": 34650, "price": 999.99},
-    {"type": "gpu", "name": "NVIDIA GeForce RTX 4070 Ti Super", "raw_score": 31850, "price": 799.99},
-    {"type": "gpu", "name": "AMD Radeon RX 7900 XTX", "raw_score": 31500, "price": 899.99},
-    {"type": "gpu", "name": "NVIDIA GeForce RTX 4070 Super", "raw_score": 30150, "price": 599.99},
-    {"type": "gpu", "name": "AMD Radeon RX 7800 XT", "raw_score": 24350, "price": 479.99},
-    {"type": "gpu", "name": "NVIDIA GeForce RTX 4060", "raw_score": 19580, "price": 299.99},
-    {"type": "gpu", "name": "NVIDIA GeForce RTX 3060", "raw_score": 17100, "price": 279.99},
-    {"type": "gpu", "name": "AMD Radeon RX 6600", "raw_score": 14950, "price": 199.99},
-    {"type": "gpu", "name": "NVIDIA GeForce GTX 1660 Super", "raw_score": 12750, "price": 169.99},
-    {"type": "cpu", "name": "Intel Core i9-14900K", "raw_score": 60100, "price": 529.99},
-    {"type": "cpu", "name": "Intel Core i7-14700K", "raw_score": 53200, "price": 389.99},
-    {"type": "cpu", "name": "Intel Core i7-13700K", "raw_score": 46450, "price": 349.99},
-    {"type": "cpu", "name": "AMD Ryzen 7 7800X3D", "raw_score": 34280, "price": 389.99},
-    {"type": "cpu", "name": "Intel Core i5-12600K", "raw_score": 27600, "price": 175.00},
-    {"type": "cpu", "name": "AMD Ryzen 5 5600X", "raw_score": 21800, "price": 145.00},
-    {"type": "ram", "name": "Corsair Vengeance 32GB DDR5-6000", "raw_score": 100, "price": 99.99},
-    {"type": "ram", "name": "Corsair Vengeance 32GB DDR4-3600", "raw_score": 78, "price": 65.00}
+    {"type": "gpu", "name": "NVIDIA GeForce RTX 4090", "raw_score": 38900, "price": 1599.99, "tdp": 450},
+    {"type": "gpu", "name": "NVIDIA GeForce RTX 4080 Super", "raw_score": 34650, "price": 999.99, "tdp": 320},
+    {"type": "gpu", "name": "NVIDIA GeForce RTX 4070 Ti Super", "raw_score": 31850, "price": 799.99, "tdp": 285},
+    {"type": "gpu", "name": "AMD Radeon RX 7900 XTX", "raw_score": 31500, "price": 899.99, "tdp": 355},
+    {"type": "gpu", "name": "NVIDIA GeForce RTX 4070 Super", "raw_score": 30150, "price": 599.99, "tdp": 220},
+    {"type": "gpu", "name": "AMD Radeon RX 7800 XT", "raw_score": 24350, "price": 479.99, "tdp": 263},
+    {"type": "gpu", "name": "NVIDIA GeForce RTX 4060", "raw_score": 19580, "price": 299.99, "tdp": 115},
+    {"type": "gpu", "name": "NVIDIA GeForce RTX 3060", "raw_score": 17100, "price": 279.99, "tdp": 170},
+    {"type": "gpu", "name": "AMD Radeon RX 6600", "raw_score": 14950, "price": 199.99, "tdp": 132},
+    {"type": "gpu", "name": "NVIDIA GeForce GTX 1660 Super", "raw_score": 12750, "price": 169.99, "tdp": 125},
+
+    {"type": "cpu", "name": "Intel Core i9-14900K", "raw_score": 60100, "price": 529.99, "socket": "LGA1700", "tdp": 253},
+    {"type": "cpu", "name": "Intel Core i7-14700K", "raw_score": 53200, "price": 389.99, "socket": "LGA1700", "tdp": 253},
+    {"type": "cpu", "name": "Intel Core i7-13700K", "raw_score": 46450, "price": 349.99, "socket": "LGA1700", "tdp": 253},
+    {"type": "cpu", "name": "AMD Ryzen 7 7800X3D", "raw_score": 34280, "price": 389.99, "socket": "AM5", "tdp": 120},
+    {"type": "cpu", "name": "Intel Core i5-12600K", "raw_score": 27600, "price": 175.00, "socket": "LGA1700", "tdp": 150},
+    {"type": "cpu", "name": "AMD Ryzen 5 5600X", "raw_score": 21800, "price": 145.00, "socket": "AM4", "tdp": 65},
+
+    {"type": "ram", "name": "Corsair Vengeance 32GB DDR5-6000", "raw_score": 100, "price": 99.99, "ddr_type": "DDR5", "spec": "DDR5 • 6000 MT/s • 2x16GB"},
+    {"type": "ram", "name": "Corsair Vengeance 32GB DDR4-3600", "raw_score": 78, "price": 65.00, "ddr_type": "DDR4", "spec": "DDR4 • 3600 MT/s • 2x16GB"},
+
+    {"type": "psu", "name": "Corsair CX650M 650W 80+ Bronze", "raw_score": 650, "price": 69.99, "wattage": 650, "spec": "650W • 80+ Bronze • Semi-Modular"},
+    {"type": "psu", "name": "Corsair RM750e 750W 80+ Gold", "raw_score": 750, "price": 99.99, "wattage": 750, "spec": "750W • 80+ Gold • ATX 3.0"},
+    {"type": "psu", "name": "MSI MAG A850GL 850W 80+ Gold", "raw_score": 850, "price": 109.99, "wattage": 850, "spec": "850W • 80+ Gold • PCIe 5.0"},
+    {"type": "psu", "name": "Corsair RM1000e 1000W 80+ Gold", "raw_score": 1000, "price": 159.99, "wattage": 1000, "spec": "1000W • 80+ Gold • High-Headroom"},
+
+    {"type": "motherboard", "name": "MSI PRO B760-P WiFi DDR4", "raw_score": 85, "price": 149.99, "socket": "LGA1700", "ddr_type": "DDR4", "spec": "LGA1700 • DDR4 • PCIe 4.0"},
+    {"type": "motherboard", "name": "ASUS TUF Gaming Z790-Plus WiFi DDR5", "raw_score": 95, "price": 219.99, "socket": "LGA1700", "ddr_type": "DDR5", "spec": "LGA1700 • DDR5 • PCIe 5.0"},
+    {"type": "motherboard", "name": "MSI B550-A PRO ATX", "raw_score": 80, "price": 109.99, "socket": "AM4", "ddr_type": "DDR4", "spec": "AM4 • DDR4 • PCIe 4.0"},
+    {"type": "motherboard", "name": "ASUS TUF Gaming B650-PLUS WiFi", "raw_score": 90, "price": 189.99, "socket": "AM5", "ddr_type": "DDR5", "spec": "AM5 • DDR5 • PCIe 5.0"}
 ]
 
 
@@ -267,18 +325,18 @@ def resolve_part_benchmark(kind: str, part_name: str) -> tuple[int, float]:
 
     return 0, 0.0
 
+
 CATALOG_CACHE: dict = {}
+
 
 def get_enriched_catalog(current_cpu: str = "", current_gpu: str = "") -> list[dict]:
     """
     Syncs HARDWARE_CATALOG with Neon DB benchmark scores and prices, and dynamically
     calculates real performance_boost (% gain) against the user's current hardware.
     """
-
     cache_key = f"{current_cpu.strip()}|{current_gpu.strip()}"
     if cache_key in CATALOG_CACHE:
         return CATALOG_CACHE[cache_key]
-
 
     cpu_raw, _ = resolve_part_benchmark("cpu", current_cpu) if current_cpu else (0, 0.0)
     gpu_raw, _ = resolve_part_benchmark("gpu", current_gpu) if current_gpu else (0, 0.0)
@@ -309,7 +367,12 @@ def get_enriched_catalog(current_cpu: str = "", current_gpu: str = "") -> list[d
             "price": round(float(price), 2),
             "gain_pct": gain_pct,
             "performance_boost": boost_label,
-            "is_upgrade": gain_pct > 5
+            "is_upgrade": gain_pct > 5 if kind in ("cpu", "gpu") else False,
+            "spec": item.get("spec", ""),
+            "socket": item.get("socket"),
+            "ddr_type": item.get("ddr_type"),
+            "wattage": item.get("wattage"),
+            "compatibility": evaluate_part_compatibility(kind.upper(), item["name"], item),
         })
 
     CATALOG_CACHE[cache_key] = enriched
@@ -346,6 +409,11 @@ class HardwareProfile(BaseModel):
     psu_watts: int | None = None
     ram: RamDetail | None = None
     is_laptop: bool = False
+    motherboard: str | None = None
+    ram_sticks: int | None = None
+    ram_slots: int | None = None
+    ram_summary: str | None = None
+    power: dict | None = None
     analysis: AnalysisDetail
 
 
@@ -396,12 +464,31 @@ class ConsultationRequest(BaseModel):
     cpu_name: Optional[str] = None
     gpu_name: Optional[str] = None
     ram_gb: Optional[int] = None
+    motherboard: Optional[str] = None
+    ram_summary: Optional[str] = None
+    ram_sticks: Optional[int] = None
+    estimated_tdp_w: Optional[int] = None
+    recommended_psu_w: Optional[int] = None
+    user_psu_w: Optional[int] = None
+
+
+class BuildAnalyzeRequest(BaseModel):
+    current_cpu: str
+    current_gpu: str
+    selected_cpu: Optional[str] = None
+    selected_gpu: Optional[str] = None
+    selected_ram: Optional[str] = None
+    selected_psu: Optional[str] = None
+    selected_motherboard: Optional[str] = None
 
 
 class SaveBuild(BaseModel):
     profile_name: str
     cpu: str
     gpu: str
+    ram: Optional[str] = None
+    psu: Optional[str] = None
+    motherboard: Optional[str] = None
     total_cost_usd: float
     ram_gb: Optional[int] = 32
     storage_gb: Optional[int] = 512
@@ -428,6 +515,10 @@ def run_diagnostic_scan():
     ram_speed = hardware.get("ram_speed_mts")
     is_laptop = hardware.get("is_laptop", False)
     scanned_storage = hardware.get("storage_gb", 0)
+    motherboard = hardware.get("motherboard", "Unknown Motherboard")
+    ram_summary = hardware.get("ram_summary", "Detected via OS")
+    ram_sticks = hardware.get("ram_modules")
+    ram_slots = hardware.get("ram_slots")
 
     # Database lookup with fail-safe fallback to MOCK_DB
     cpu_info = safe_find_part("cpu", scanned_cpu)
@@ -458,7 +549,8 @@ def run_diagnostic_scan():
     cpu_rating = normalize_score(cpu_raw_score)
     gpu_rating = normalize_score(gpu_raw_score)
 
-    estimated_watts = int((cpu_tdp + gpu_tdp + 50) * 1.2)
+    power_info = estimate_power_requirements(scanned_cpu, scanned_gpu)
+    estimated_watts = power_info["recommended_psu_w"]
     scanned_psu = "N/A (laptop)" if is_laptop else f"Estimated Required: {estimated_watts}W"
 
     bottleneck = "None"
@@ -487,6 +579,10 @@ def run_diagnostic_scan():
         "ram_gb": scanned_ram,
         "bottleneck": bottleneck,
         "overall_score": overall_score,
+        "motherboard": motherboard,
+        "ram_summary": ram_summary,
+        "ram_sticks": ram_sticks,
+        "power": power_info,
     })
 
     return {
@@ -505,6 +601,11 @@ def run_diagnostic_scan():
                 "score": round(min(10.0, ram_score / 10), 1) if ram_score is not None else None,
             },
             "is_laptop": is_laptop,
+            "motherboard": motherboard,
+            "ram_sticks": ram_sticks,
+            "ram_slots": ram_slots,
+            "ram_summary": ram_summary,
+            "power": power_info,
             "analysis": {
                 "bottleneck_detected": bottleneck,
                 "system_status": "Optimal" if bottleneck == "None" else ("Bottleneck Detected" if is_laptop else "Upgrade Recommended"),
@@ -627,37 +728,164 @@ def get_game_requirements_endpoint(game_name: str):
     return {"success": True, "data": specs}
 
 
-# --- ENRICHED CATALOG ROUTE ---
+# --- ENRICHED CATALOG & INTERACTIVE BUILD SANDBOX ROUTES ---
 @app.get("/api/catalog")
 def get_hardware_catalog(cpu: Optional[str] = None, gpu: Optional[str] = None):
-    return {"success": True, "catalog": get_enriched_catalog(cpu or "", gpu or "")}
+    enriched = get_enriched_catalog(cpu or "", gpu or "")
+    return {
+        "success": True,
+        "catalog": enriched,
+        "cpus": [item for item in enriched if item["type"] == "cpu"],
+        "gpus": [item for item in enriched if item["type"] == "gpu"],
+        "rams": [item for item in enriched if item["type"] == "ram"],
+        "psus": [item for item in enriched if item["type"] == "psu"],
+        "motherboards": [item for item in enriched if item["type"] == "motherboard"],
+    }
+
+
+@app.post("/api/analyze-build")
+def analyze_custom_build(req: BuildAnalyzeRequest):
+    curr_cpu = req.current_cpu.strip()
+    curr_gpu = req.current_gpu.strip()
+    new_cpu = (req.selected_cpu or curr_cpu).strip()
+    new_gpu = (req.selected_gpu or curr_gpu).strip()
+    new_ram = (req.selected_ram or "").strip()
+    new_psu = (req.selected_psu or "").strip()
+    new_board = (req.selected_motherboard or "").strip()
+
+    curr_cpu_raw, curr_cpu_price = resolve_part_benchmark("cpu", curr_cpu)
+    curr_gpu_raw, curr_gpu_price = resolve_part_benchmark("gpu", curr_gpu)
+    new_cpu_raw, new_cpu_price = resolve_part_benchmark("cpu", new_cpu)
+    new_gpu_raw, new_gpu_price = resolve_part_benchmark("gpu", new_gpu)
+
+    def catalog_item(kind: str, name: str) -> dict:
+        if not name:
+            return {}
+        for item in HARDWARE_CATALOG:
+            if item["type"] == kind and item["name"].lower() == name.lower():
+                return item
+        return {}
+
+    ram_item = catalog_item("ram", new_ram)
+    psu_item = catalog_item("psu", new_psu)
+    board_item = catalog_item("motherboard", new_board)
+
+    ram_cost = float(ram_item.get("price", 0.0))
+    psu_cost = float(psu_item.get("price", 0.0))
+    board_cost = float(board_item.get("price", 0.0))
+
+    cpu_changed = new_cpu.lower() != curr_cpu.lower()
+    gpu_changed = new_gpu.lower() != curr_gpu.lower()
+    ram_changed = bool(new_ram)
+    psu_changed = bool(new_psu)
+    board_changed = bool(new_board)
+
+    current_value = round(curr_cpu_price + curr_gpu_price, 2)
+    upgraded_value = round(new_cpu_price + new_gpu_price + ram_cost + psu_cost + board_cost, 2)
+    upgrade_cost = round(
+        (new_cpu_price if cpu_changed else 0.0)
+        + (new_gpu_price if gpu_changed else 0.0)
+        + ram_cost
+        + psu_cost
+        + board_cost,
+        2,
+    )
+
+    curr_total_raw = max(1, curr_cpu_raw + curr_gpu_raw)
+    new_total_raw = new_cpu_raw + new_gpu_raw
+    perf_gain_pct = round(((new_total_raw - curr_total_raw) / curr_total_raw) * 100)
+    new_overall_score = int((normalize_score(new_cpu_raw) + normalize_score(new_gpu_raw)) / 2 * 10)
+
+    # Cross-component compatibility check across all selected interchangeable parts
+    warnings = []
+    scan_ram = (LAST_SCAN.get("ram_summary") or "").upper()
+    active_ddr = ram_item.get("ddr_type") or ("DDR5" if "DDR5" in scan_ram else "DDR4")
+    active_board_ddr = board_item.get("ddr_type") or ("DDR5" if "DDR5" in scan_ram else "DDR4")
+    if active_ddr and active_board_ddr and active_ddr != active_board_ddr:
+        warnings.append(f"{active_ddr} RAM is incompatible with {active_board_ddr} motherboard")
+
+    cpu_cat_item = catalog_item("cpu", new_cpu)
+    cpu_socket = cpu_cat_item.get("socket") or "LGA1700"
+    board_socket = board_item.get("socket") or "LGA1700"
+    if cpu_socket and board_socket and cpu_socket != board_socket:
+        warnings.append(f"{new_cpu} ({cpu_socket}) does not fit {board_socket} motherboard")
+
+    power_est = estimate_power_requirements(new_cpu, new_gpu)
+    needed_psu = power_est["recommended_psu_w"]
+    selected_psu_w = psu_item.get("wattage") or (LAST_SCAN.get("power") or {}).get("recommended_psu_w") or 600
+    if selected_psu_w < power_est["estimated_tdp_w"]:
+        warnings.append(f"{selected_psu_w}W PSU is below {power_est['estimated_tdp_w']}W peak draw")
+    elif selected_psu_w < needed_psu:
+        warnings.append(f"Recommended PSU is {needed_psu}W+ (currently {selected_psu_w}W)")
+
+    return {
+        "success": True,
+        "selected_cpu": new_cpu,
+        "selected_gpu": new_gpu,
+        "selected_ram": new_ram,
+        "selected_psu": new_psu,
+        "selected_motherboard": new_board,
+        "any_changed": any([cpu_changed, gpu_changed, ram_changed, psu_changed, board_changed]),
+        "current_value": current_value,
+        "upgraded_value": upgraded_value,
+        "upgrade_cost": upgrade_cost,
+        "perf_gain_pct": perf_gain_pct,
+        "new_overall_score": new_overall_score,
+        "warnings": warnings,
+    }
 
 
 # --- QUICK UPGRADE ROUTE ---
 @app.get("/api/quick-upgrades")
-def get_quick_upgrades(budget: int, bottleneck: str, cpu: Optional[str] = None, gpu: Optional[str] = None):
-    btnk = bottleneck.strip().lower()
-    if btnk in ("none", "unknown", ""):
-        return {
-            "success": True,
-            "budget": budget,
-            "no_upgrade_needed": True,
-            "recommendations": []
-        }
+def get_quick_upgrades(
+    budget: int,
+    bottleneck: str,
+    cpu: Optional[str] = None,
+    gpu: Optional[str] = None,
+    purpose: Optional[str] = None,
+    fps: Optional[int] = None,
+    resolution: Optional[str] = None,
+):
+    btnk = (bottleneck or "None").strip().lower()
+    purpose_clean = (purpose or "Gaming").strip().lower()
+    res_clean = (resolution or "1080p").strip().upper()
+    target_fps = fps or 60
 
-    current_name = ((cpu if btnk == "cpu" else gpu) or "").strip()
-    current_raw, _ = resolve_part_benchmark(btnk, current_name)
+    demanding_workload = (
+        res_clean in ("1440P", "4K")
+        or target_fps >= 120
+        or purpose_clean in ("video editing", "streaming")
+    )
+
+    if btnk in ("none", "unknown", ""):
+        if not demanding_workload and budget <= 550:
+            return {
+                "success": True,
+                "budget": budget,
+                "no_upgrade_needed": True,
+                "recommendations": []
+            }
+        target_kind = "cpu" if purpose_clean == "video editing" else "gpu"
+        min_multiplier = 1.05
+    else:
+        target_kind = "cpu" if btnk == "cpu" else "gpu"
+        min_multiplier = 1.10
+
+    current_name = ((cpu if target_kind == "cpu" else gpu) or "").strip()
+    current_raw, _ = resolve_part_benchmark(target_kind, current_name)
     if current_raw == 0:
-        current_raw = 15000
+        current_raw = 26900 if target_kind == "gpu" else 31000
 
     recs = []
-    if get_connection and btnk in PART_TABLES:
-        cfg = PART_TABLES[btnk]
+    seen_names = set()
+
+    if get_connection and target_kind in PART_TABLES:
+        cfg = PART_TABLES[target_kind]
         try:
             with get_connection() as conn:
                 socket_clause = ""
-                params: list = [int(current_raw * 1.10), budget]
-                if btnk == "cpu" and current_name:
+                params: list = [int(current_raw * min_multiplier), budget]
+                if target_kind == "cpu" and current_name:
                     db_cpu = safe_find_part("cpu", current_name)
                     if db_cpu:
                         socket_clause = " AND socket = (SELECT socket FROM cpu_benchmarks WHERE cpu_name = %s)"
@@ -667,32 +895,45 @@ def get_quick_upgrades(budget: int, bottleneck: str, cpu: Optional[str] = None, 
                     f"""SELECT {cfg['name_col']}, {cfg['perf_col']}, price
                         FROM {cfg['table']}
                         WHERE {cfg['perf_col']} >= %s AND price IS NOT NULL AND price > 0 AND price <= %s{socket_clause}
-                        ORDER BY {cfg['perf_col']}::float / price DESC LIMIT 3""",
+                        ORDER BY {cfg['perf_col']} DESC LIMIT 3""",
                     params,
                 ).fetchall()
 
                 for r in rows:
                     gain_pct = round(((r[1] - current_raw) / max(1, current_raw)) * 100)
-                    recs.append({
-                        "type": btnk,
-                        "name": r[0],
-                        "raw_score": int(r[1]),
-                        "normalized_score": normalize_score(int(r[1])),
-                        "price": round(float(r[2]), 2),
-                        "gain_pct": gain_pct,
-                        "performance_boost": f"+{gain_pct}%"
-                    })
+                    if gain_pct >= 5:
+                        seen_names.add(r[0].lower())
+                        live_p, is_live = safe_price(target_kind, {"db_name": r[0], "list_price": float(r[2])})
+                        final_price = float(live_p) if live_p is not None else float(r[2])
+                        if final_price <= budget:
+                            recs.append({
+                                "type": target_kind,
+                                "name": r[0],
+                                "raw_score": int(r[1]),
+                                "normalized_score": normalize_score(int(r[1])),
+                                "price": round(final_price, 2),
+                                "is_live": is_live,
+                                "gain_pct": gain_pct,
+                                "performance_boost": f"+{gain_pct}%"
+                            })
         except Exception as e:
             print(f"Quick upgrades DB query failed: {e}")
 
-    if not recs:
+    if len(recs) < 3:
         catalog = get_enriched_catalog(cpu or "", gpu or "")
-        recs = [
-            item for item in catalog
-            if item["type"] == btnk and item["is_upgrade"] and item["price"] <= budget
-        ]
-        recs.sort(key=lambda x: x["gain_pct"], reverse=True)
+        for item in sorted(catalog, key=lambda x: x["raw_score"], reverse=True):
+            if (
+                item["type"] == target_kind
+                and item["gain_pct"] >= 5
+                and item["price"] <= budget
+                and item["name"].lower() not in seen_names
+            ):
+                seen_names.add(item["name"].lower())
+                recs.append(item)
+            if len(recs) >= 3:
+                break
 
+    recs.sort(key=lambda x: x["raw_score"], reverse=True)
     return {
         "success": True,
         "budget": budget,
@@ -736,7 +977,7 @@ def query_local_ollama(prompt: str) -> Optional[str]:
         "keep_alive": "2h",
         "options": {
             "temperature": 0.2,
-            "num_predict": 110
+            "num_predict": 120
         }
     }).encode("utf-8")
 
@@ -794,6 +1035,13 @@ def get_ai_hardware_advice(request: ConsultationRequest):
     cpu_label = (request.cpu_name or LAST_SCAN.get("cpu") or "Intel Core i7-12700K").strip()
     gpu_label = (request.gpu_name or LAST_SCAN.get("gpu") or "NVIDIA GeForce RTX 4070").strip()
     ram_total = request.ram_gb or LAST_SCAN.get("ram_gb") or 32
+    board_label = request.motherboard or LAST_SCAN.get("motherboard") or "Unknown Motherboard"
+    ram_summary = request.ram_summary or LAST_SCAN.get("ram_summary") or "Detected via OS"
+    ram_sticks = request.ram_sticks if request.ram_sticks is not None else LAST_SCAN.get("ram_sticks")
+    scan_power = LAST_SCAN.get("power") or estimate_power_requirements(cpu_label, gpu_label)
+    est_tdp = request.estimated_tdp_w or scan_power.get("estimated_tdp_w")
+    rec_psu = request.recommended_psu_w or scan_power.get("recommended_psu_w")
+    user_psu = request.user_psu_w
 
     cpu_raw, _ = resolve_part_benchmark("cpu", cpu_label)
     gpu_raw, _ = resolve_part_benchmark("gpu", gpu_label)
@@ -803,6 +1051,27 @@ def get_ai_hardware_advice(request: ConsultationRequest):
 
     raw_btnk = str(request.current_bottleneck or "").strip()
     btnk = LAST_SCAN.get("bottleneck", "None") if raw_btnk.lower() in ("", "unknown") else raw_btnk
+
+    # Detect system-level RAM and PSU flags
+    issues = []
+    if ram_sticks == 1:
+        issues.append("Single-channel RAM detected (only 1 DIMM stick installed, hurting gaming 1% lows)")
+    if ram_total and ram_total < 16:
+        issues.append(f"Low RAM capacity ({ram_total}GB; 16GB-32GB recommended)")
+    elif ram_total and ram_total < 32 and (request.purpose or "").lower() in ("video editing", "streaming"):
+        issues.append(f"{ram_total}GB RAM is tight for {request.purpose} (32GB recommended)")
+
+    if user_psu and est_tdp:
+        if user_psu < est_tdp:
+            issues.append(
+                f"CRITICAL PSU DEFICIT: User's {user_psu}W PSU is below the estimated {est_tdp}W peak load ({rec_psu}W+ required)"
+            )
+        elif rec_psu and user_psu < rec_psu:
+            issues.append(
+                f"Tight PSU headroom: {user_psu}W PSU leaves minimal spike margin for {est_tdp}W peak draw ({rec_psu}W+ ideal)"
+            )
+
+    issues_text = "; ".join(issues) if issues else "No motherboard, RAM, or PSU issues detected."
 
     steam_data = {}
     if request.game_name:
@@ -818,7 +1087,7 @@ def get_ai_hardware_advice(request: ConsultationRequest):
         if request.target_fps and request.target_resolution:
             goal_line += f" at {request.target_fps} FPS ({request.target_resolution})"
 
-    cache_key = f"{request.game_name}_{request.purpose}_{request.budget}_{btnk}_{request.target_fps}_{request.target_resolution}_{cpu_label}_{gpu_label}"
+    cache_key = f"{request.game_name}_{request.purpose}_{request.budget}_{btnk}_{request.target_fps}_{request.target_resolution}_{cpu_label}_{gpu_label}_{user_psu}_{ram_sticks}"
     if cache_key in AI_CACHE:
         return {
             "success": True,
@@ -837,27 +1106,47 @@ def get_ai_hardware_advice(request: ConsultationRequest):
     top_pick = valid_upgrades[0] if valid_upgrades else None
 
     is_optimal = btnk.lower() == "none" and overall_score >= 80
-    if is_optimal and not top_pick:
+    system_context = (
+        f"User PC: CPU={cpu_label} ({cpu_score}/10), GPU={gpu_label} ({gpu_score}/10), "
+        f"Motherboard={board_label}, RAM={ram_total}GB ({ram_summary}), "
+        f"Est. Load={est_tdp}W, User PSU={f'{user_psu}W' if user_psu else 'Unspecified'}. "
+        f"Detected System Flags: {issues_text}."
+    )
+
+    if issues:
         prompt = (
-            f"You are NextSpec AI. The user's PC scores {overall_score}/100 ({cpu_label} at {cpu_score}/10, {gpu_label} at {gpu_score}/10, {ram_total}GB RAM) "
-            f"with zero bottlenecks. Their goal is {goal_line} with a ${request.budget} budget. "
+            f"You are NextSpec AI. {system_context} Goal: {goal_line} with a ${request.budget} budget. "
+            f"In two brief sentences, prioritize warning the user about the detected system flag(s) above and advise fixing that first."
+        )
+    elif is_optimal and not top_pick:
+        prompt = (
+            f"You are NextSpec AI. {system_context} Overall score is {overall_score}/100 with zero bottlenecks. "
+            f"Their goal is {goal_line} with a ${request.budget} budget. "
             f"In two brief sentences, confirm their system score ({overall_score}/100) already exceeds {goal_line} and advise saving their ${request.budget} budget."
         )
     elif top_pick:
         prompt = (
-            f"You are NextSpec AI. The user's PC scores {overall_score}/100 ({cpu_label} at {cpu_score}/10, {gpu_label} at {gpu_score}/10). "
+            f"You are NextSpec AI. {system_context} Overall score is {overall_score}/100. "
             f"For {goal_line} within ${request.budget}, recommend upgrading to the {top_pick['name']} (${top_pick['price']}, {top_pick['performance_boost']} performance gain, {top_pick['normalized_score']}/10 score) in two brief sentences."
         )
     else:
         prompt = (
-            f"You are NextSpec AI. The user's PC has a {cpu_label} ({cpu_score}/10) and {gpu_label} ({gpu_score}/10) with a {btnk} bottleneck for {goal_line}. "
+            f"You are NextSpec AI. {system_context} There is a {btnk} bottleneck for {goal_line}. "
             f"Explain in two brief sentences that no {btnk} outperforming their current score fits within ${request.budget} and advise raising the budget."
         )
 
     ai_text = query_local_ollama(prompt)
 
-    if not is_score_valid_advice(ai_text or "", cpu_raw, gpu_raw, overall_score, btnk):
-        if is_optimal and not top_pick:
+    if issues and ai_text and not any(k in ai_text.lower() for k in ("psu", "watt", "power", "ram", "channel", "memory")):
+        ai_text = None
+
+    if not ai_text or (not issues and not is_score_valid_advice(ai_text, cpu_raw, gpu_raw, overall_score, btnk)):
+        if issues:
+            ai_text = (
+                f"System Diagnostic Alert: {issues[0]}. "
+                f"Resolve this hardware constraint before investing your ${request.budget} budget into further CPU or GPU upgrades for {goal_line}."
+            )
+        elif is_optimal and not top_pick:
             ai_text = (
                 f"Your {cpu_label} ({cpu_score}/10) and {gpu_label} ({gpu_score}/10) achieve a {overall_score}/100 optimal score with no bottlenecks and already exceed {goal_line}. "
                 f"No upgrade is needed—save your ${request.budget} budget until you step up to a higher-tier generational card."
@@ -882,6 +1171,54 @@ def get_ai_hardware_advice(request: ConsultationRequest):
         "steam_requirements": steam_data,
         "ai_insight": ai_text
     }
+
+# --- CHATBOT ROUTE ---
+class ChatRequest(BaseModel):
+    message: str
+    history: list[dict] = []
+
+
+@app.post("/api/chat")
+def hardware_chatbot(req: ChatRequest):
+    if not LAST_SCAN:
+        try:
+            run_diagnostic_scan()
+        except Exception:
+            pass
+
+    cpu = LAST_SCAN.get("cpu", "Intel Core i7-12700K")
+    gpu = LAST_SCAN.get("gpu", "NVIDIA GeForce RTX 4070")
+    ram_gb = LAST_SCAN.get("ram_gb", 32)
+    ram_sum = LAST_SCAN.get("ram_summary", "Detected via OS")
+    board = LAST_SCAN.get("motherboard", "Unknown Motherboard")
+    score = LAST_SCAN.get("overall_score", 89)
+    btnk = LAST_SCAN.get("bottleneck", "None")
+    power = LAST_SCAN.get("power") or estimate_power_requirements(cpu, gpu)
+
+    recent_turns = "\n".join(
+        f"{m.get('role', 'user').upper()}: {m.get('content', '')}"
+        for m in req.history[-4:]
+    )
+
+    history_block = f"Recent Chat:\n{recent_turns}\n" if recent_turns else ""
+
+    prompt = (
+        f"You are NextSpec AI, a concise, accurate PC hardware assistant. Answer in 2-4 clear sentences.\n"
+        f"User's Scanned PC: CPU={cpu}, GPU={gpu}, Motherboard={board}, RAM={ram_gb}GB ({ram_sum}), "
+        f"Score={score}/100, Bottleneck={btnk}, Est. Draw={power.get('estimated_tdp_w')}W (Rec PSU: {power.get('recommended_psu_w')}W+).\n"
+        f"{history_block}"
+        f"USER QUESTION: {req.message}\n"
+        f"Base your answer directly on their scanned hardware specs above."
+    )
+
+    reply = query_local_ollama(prompt)
+    if not reply:
+        reply = (
+            f"Based on your scanned {cpu} and {gpu} ({score}/100 score, {ram_gb}GB RAM, "
+            f"~{power.get('estimated_tdp_w')}W estimated load), local Ollama is temporarily offline—start Ollama (`llama3.2:3b`) for live Q&A."
+        )
+
+    return {"success": True, "reply": reply}
 
 
 # --- SAVE / LIST / LOAD / DELETE BUILD ROUTES ---
@@ -938,21 +1275,123 @@ def delete_saved_build(profile_name: str):
     raise HTTPException(status_code=404, detail="Saved build not found.")
 
 
+def evaluate_part_compatibility(category: str, name: str, spec_data: dict) -> dict:
+    """
+    Evaluates a searched CPU, GPU, RAM, or PSU against the user's scanned system
+    (motherboard/socket, DDR generation, and PSU wattage headroom).
+    """
+    if not LAST_SCAN:
+        try:
+            run_diagnostic_scan()
+        except Exception:
+            pass
+
+    curr_cpu = LAST_SCAN.get("cpu", "")
+    curr_gpu = LAST_SCAN.get("gpu", "")
+    curr_board = LAST_SCAN.get("motherboard", "")
+    curr_ram_sum = (LAST_SCAN.get("ram_summary") or "").upper()
+    scan_power = LAST_SCAN.get("power") or estimate_power_requirements(curr_cpu, curr_gpu)
+    rec_psu_w = scan_power.get("recommended_psu_w") or 600
+    cpu_tdp_w = scan_power.get("cpu_tdp_w") or 125
+
+    cat = category.upper()
+
+    # 1. CPU Socket Check (matches scanned CPU socket in Neon DB or inferred socket)
+    if cat == "CPU":
+        part_socket = (spec_data.get("socket") or "").strip().upper()
+        curr_socket = ""
+        if get_connection and curr_cpu:
+            try:
+                cleaned = clean_part_name("cpu", curr_cpu)
+                with get_connection() as conn:
+                    row = conn.execute(
+                        "SELECT socket FROM cpu_benchmarks WHERE cpu_name ILIKE %s ORDER BY LENGTH(cpu_name) LIMIT 1",
+                        (cleaned + "%",),
+                    ).fetchone()
+                    if row and row[0]:
+                        curr_socket = str(row[0]).strip().upper()
+            except Exception:
+                pass
+
+        if not curr_socket:
+            u = curr_cpu.upper()
+            if any(k in u for k in ("12700", "12600", "12900", "13700", "13600", "13900", "14700", "14600", "14900")):
+                curr_socket = "LGA1700"
+            elif any(k in u for k in ("7800", "7950", "7600", "9800", "9950")):
+                curr_socket = "AM5"
+            elif any(k in u for k in ("5600", "5700", "5800", "5900", "5950")):
+                curr_socket = "AM4"
+
+        if part_socket and curr_socket:
+            if part_socket == curr_socket:
+                return {"status": "compatible", "label": "Compatible", "reason": f"Matches {curr_socket} socket ({curr_board})"}
+            return {"status": "incompatible", "label": "Incompatible", "reason": f"Requires {part_socket}; board uses {curr_socket}"}
+        return {"status": "warning", "label": "Verify Socket", "reason": f"Confirm socket matches {curr_board}"}
+
+    # 2. GPU Power Headroom Check (calculates new total TDP + 30% headroom vs current PSU requirement)
+    if cat == "GPU":
+        gpu_tdp = spec_data.get("tdp")
+        if not gpu_tdp:
+            est = estimate_power_requirements(curr_cpu, name)
+            gpu_tdp = est.get("gpu_tdp_w", 200)
+        new_total_tdp = int(cpu_tdp_w + float(gpu_tdp) + 75)
+        needed_psu = int(math.ceil((new_total_tdp * 1.30) / 50.0) * 50)
+        if needed_psu > rec_psu_w:
+            return {
+                "status": "warning",
+                "label": f"Needs {needed_psu}W+ PSU",
+                "reason": f"Est. system draw {new_total_tdp}W exceeds current {rec_psu_w}W baseline",
+            }
+        return {
+            "status": "compatible",
+            "label": "Compatible",
+            "reason": f"Fits within {rec_psu_w}W PSU headroom (~{new_total_tdp}W peak load)",
+        }
+
+    # 3. RAM DDR Generation Check (DDR4 vs DDR5)
+    if cat == "RAM":
+        part_ddr = (spec_data.get("ddr_type") or "").upper()
+        if not part_ddr:
+            part_ddr = "DDR5" if "DDR5" in name.upper() else ("DDR4" if "DDR4" in name.upper() else "")
+        curr_ddr = "DDR5" if "DDR5" in curr_ram_sum else ("DDR4" if "DDR4" in curr_ram_sum else "")
+
+        if part_ddr and curr_ddr:
+            if part_ddr == curr_ddr:
+                return {"status": "compatible", "label": "Compatible", "reason": f"Matches motherboard {curr_ddr} memory slots"}
+            return {"status": "incompatible", "label": "Incompatible", "reason": f"{part_ddr} will not fit {curr_ddr} motherboard"}
+        return {"status": "warning", "label": "Check DDR Type", "reason": f"Verify DDR4/DDR5 support on {curr_board}"}
+
+    # 4. PSU Wattage Sufficiency Check
+    if cat == "PSU":
+        psu_w = int(spec_data.get("wattage") or 0)
+        est_tdp = scan_power.get("estimated_tdp_w") or 425
+        if psu_w > 0:
+            if psu_w < est_tdp:
+                return {"status": "incompatible", "label": "Underpowered", "reason": f"{psu_w}W is below your {est_tdp}W peak draw"}
+            if psu_w < rec_psu_w:
+                return {"status": "warning", "label": "Tight Headroom", "reason": f"{psu_w}W works, but {rec_psu_w}W+ is recommended"}
+            return {"status": "compatible", "label": "Compatible", "reason": f"Provides ample headroom for {est_tdp}W peak load"}
+
+    return {"status": "compatible", "label": "Compatible", "reason": "No conflicts detected"}
+
+
 # --- PARTS SEARCH ROUTE ---
 @app.get("/api/parts/search")
 def search_components(q: str, category: str = "all"):
     """
-    Searches Neon DB (CPU, GPU, RAM, PSU) + live eBay pricing for any user-typed component.
-    Falls back to enriched catalog with real benchmark scores if DB is unavailable.
+    Searches Neon DB (CPU, GPU) + HARDWARE_CATALOG (RAM, PSU, Motherboard, and offline fallback)
+    with live eBay market pricing and hardware compatibility checks.
     """
     query = q.strip()
     if not query:
         return {"success": True, "results": []}
 
     results = []
+    seen = set()
     cat = category.lower()
 
-    if get_connection:
+    # 1. Query Neon DB for GPUs and CPUs (where real PassMark tables live)
+    if get_connection and cat in ("all", "gpu", "cpu"):
         try:
             with get_connection() as conn:
                 if cat in ("all", "gpu"):
@@ -963,13 +1402,15 @@ def search_components(q: str, category: str = "all"):
                     ).fetchall()
                     for r in rows:
                         price, live = safe_price("gpu", {"db_name": r[0], "list_price": float(r[3]) if r[3] else None})
+                        seen.add(r[0].lower())
                         results.append({
                             "category": "GPU",
                             "name": r[0],
                             "benchmark": f"{r[1]} G3D Mark" if r[1] else "N/A",
                             "spec": f"{int(r[2])}W TDP" if r[2] else "Graphics Card",
                             "price": price,
-                            "is_live": live
+                            "is_live": live,
+                            "compatibility": evaluate_part_compatibility("GPU", r[0], {"tdp": r[2]}),
                         })
 
                 if cat in ("all", "cpu"):
@@ -980,62 +1421,45 @@ def search_components(q: str, category: str = "all"):
                     ).fetchall()
                     for r in rows:
                         price, live = safe_price("cpu", {"db_name": r[0], "list_price": float(r[3]) if r[3] else None})
+                        seen.add(r[0].lower())
                         results.append({
                             "category": "CPU",
                             "name": r[0],
                             "benchmark": f"{r[1]} CPU Mark" if r[1] else "N/A",
                             "spec": f"Socket {r[4]}" if r[4] else (f"{int(r[2])}W TDP" if r[2] else "Processor"),
                             "price": price,
-                            "is_live": live
-                        })
-
-                if cat in ("all", "ram"):
-                    rows = conn.execute(
-                        """SELECT ram_name, memory_score, price, capacity_gb, ddr_type, speed_mts FROM ram_specs
-                           WHERE ram_name ILIKE %s ORDER BY memory_score DESC LIMIT 6""",
-                        (f"%{query}%",),
-                    ).fetchall()
-                    for r in rows:
-                        price, live = safe_price("ram", {"db_name": r[0], "list_price": float(r[2]) if r[2] else None})
-                        results.append({
-                            "category": "RAM",
-                            "name": r[0],
-                            "benchmark": f"{r[1]} Mem Score" if r[1] else "N/A",
-                            "spec": f"{r[3]}GB {r[4]} @ {r[5]} MT/s" if r[3] else "Memory Kit",
-                            "price": price,
-                            "is_live": live
-                        })
-
-                if cat in ("all", "psu"):
-                    rows = conn.execute(
-                        """SELECT psu_name, wattage, efficiency, price FROM psu_specs
-                           WHERE psu_name ILIKE %s ORDER BY wattage ASC LIMIT 6""",
-                        (f"%{query}%",),
-                    ).fetchall()
-                    for r in rows:
-                        price, live = safe_price("psu", {"db_name": r[0], "list_price": float(r[3]) if r[3] else None})
-                        results.append({
-                            "category": "PSU",
-                            "name": r[0],
-                            "benchmark": f"{r[1]}W Output",
-                            "spec": r[2] or "Power Supply",
-                            "price": price,
-                            "is_live": live
+                            "is_live": live,
+                            "compatibility": evaluate_part_compatibility("CPU", r[0], {"socket": r[4]}),
                         })
         except Exception as e:
             print(f"Component search DB error: {e}")
 
-    # Enriched catalog fallback with real PassMark scores
-    if not results:
-        for item in get_enriched_catalog(LAST_SCAN.get("cpu", ""), LAST_SCAN.get("gpu", "")):
-            if query.lower() in item["name"].lower() and (cat == "all" or item["type"] == cat):
-                results.append({
-                    "category": item["type"].upper(),
-                    "name": item["name"],
-                    "benchmark": f"{item['raw_score']} Score ({item['normalized_score']}/10)",
-                    "spec": "Database Benchmark Reference",
-                    "price": float(item["price"]),
-                    "is_live": False
-                })
+    # 2. Search HARDWARE_CATALOG for RAM, PSU, Motherboards (always) + CPU/GPU fallback if DB returned nothing
+    term = query.lower()
+    for item in HARDWARE_CATALOG:
+        item_type = item["type"].lower()
+        if cat != "all" and item_type != cat:
+            continue
+        # If Neon DB already returned CPU/GPU rows, don't duplicate them from HARDWARE_CATALOG
+        if item_type in ("cpu", "gpu") and any(r["category"].lower() == item_type for r in results):
+            continue
+        if item["name"].lower() in seen:
+            continue
+
+        haystack = f"{item['name']} {item_type} {item.get('spec', '')}".lower()
+        if term in haystack:
+            ebay_cat = item_type if item_type in ("cpu", "gpu", "ram", "psu") else "gpu"
+            live_p, is_live = safe_price(ebay_cat, {"db_name": item["name"], "list_price": float(item["price"])})
+            bench_label = item.get("spec") or f"{item['raw_score']:,} Benchmark Score"
+            seen.add(item["name"].lower())
+            results.append({
+                "category": item_type.upper(),
+                "name": item["name"],
+                "benchmark": bench_label,
+                "spec": item.get("spec") or ("Graphics Card" if item_type == "gpu" else "Processor"),
+                "price": round(float(live_p), 2) if live_p is not None else float(item["price"]),
+                "is_live": is_live,
+                "compatibility": evaluate_part_compatibility(item_type.upper(), item["name"], item),
+            })
 
     return {"success": True, "results": results[:12]}
