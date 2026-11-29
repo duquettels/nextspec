@@ -345,7 +345,7 @@ export default function Dashboard({ scannedData, budget: initialBudget, purpose:
         fetchSavedBuilds();
       }
     } catch {
-      // Ignore
+      // Ignore save errors if offline
     }
   };
 
@@ -1008,7 +1008,7 @@ export default function Dashboard({ scannedData, budget: initialBudget, purpose:
             </div>
           )}
 
-          {/* 1. Cross-Part Compatibility Status Banner */}
+          {/* Cross-Part Compatibility Status Banner */}
           {buildAnalysis?.any_changed && (
             <div
               style={{
@@ -1080,7 +1080,7 @@ export default function Dashboard({ scannedData, budget: initialBudget, purpose:
             </div>
           </div>
 
-          {/* 2. Optional Custom Build Name + Save Button */}
+          {/* Optional Custom Build Name + Save Button */}
           {buildAnalysis?.any_changed && (
             <div style={{ marginTop: "10px", display: "grid", gap: "6px" }}>
               <input

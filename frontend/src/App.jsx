@@ -1,5 +1,5 @@
 import { useState, useEffect } from "react";
-import { Routes, Route, Navigate } from "react-router-dom";
+import { Routes, Route, Navigate, useLocation } from "react-router-dom";
 import { fetchScannedData, fetchPricing } from "./api/api";
 
 import Sidebar from "./components/Sidebar";
@@ -12,6 +12,22 @@ import GameOptimizer from "./Renders/GameOptimizer";
 import AIUpgradeAdvisor from "./Renders/AIUpgradeAdvisor";
 
 export default function App() {
+  const location = useLocation();
+
+  useEffect(() => {
+  const pageTitles = {
+    "/dashboard": "Dashboard",
+    "/3d-builder": "3D Builder",
+    "/game-optimizer": "Game Optimizer",
+    "/ai-upgrade-advisor": "AI Upgrade Advisor",
+    "/price-checker": "Price Checker"
+  };
+
+  document.title = `NextSpec | ${
+    pageTitles[location.pathname] || "NextSpec"
+  }`;
+  }, [location.pathname]);
+
   const [hardware, setHardware] = useState(null);
   const [loading, setLoading] = useState(true);
   const [pricing, setPricing] = useState(null);
@@ -104,7 +120,7 @@ export default function App() {
   if (!setupComplete) {
     return (
       <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.95)", display: "flex", justifyContent: "center", alignItems: "center", zIndex: 9999 }}>
-        <div className="panel" style={{ width: "450px", padding: "30px", background: "var(--bg-panel)" }}>
+        <div className="panel" style={{ width: "min(450px, calc(100% - 32px))", maxHeight: "calc(100vh - 32px)", overflowY: "auto", padding: "30px", background: "var(--bg-panel)" }}>
           <h2 style={{ color: "var(--accent-cyan)", marginTop: 0 }}>Initialize NextSpec</h2>
           <p style={{ fontSize: "14px", color: "var(--text-muted)", marginBottom: "20px" }}>
             Configure your upgrade parameters before analyzing telemetry.

@@ -140,9 +140,11 @@ def find_upgrade(kind: str, current_raw: int, current_name: str, min_gain: float
     cfg = PART_TABLES[kind]
     filters = f"{cfg['perf_col']} >= %s AND price IS NOT NULL AND price > 0"
     params: list = [current_raw * min_gain]
-    if max_budget is not None:
+
+    if max_budget is not None and max_budget > 0:
         filters += " AND price <= %s"
         params.append(max_budget)
+
     if kind == "cpu":
         filters += " AND socket = (SELECT socket FROM cpu_benchmarks WHERE cpu_name = %s)"
         params.append(current_name)
@@ -526,19 +528,15 @@ def run_diagnostic_scan():
 
     if cpu_info:
         cpu_raw_score = cpu_info.get("raw_score", 30000)
-        cpu_tdp = cpu_info.get("tdp") or 65
     else:
         mock_cpu = MOCK_DB.get(scanned_cpu, {})
         cpu_raw_score = mock_cpu.get("raw_score", 30000)
-        cpu_tdp = mock_cpu.get("tdp", 65)
 
     if gpu_info:
         gpu_raw_score = gpu_info.get("raw_score", 5000)
-        gpu_tdp = gpu_info.get("tdp") or 150
     else:
         mock_gpu = MOCK_DB.get(scanned_gpu, {})
         gpu_raw_score = mock_gpu.get("raw_score", 5000)
-        gpu_tdp = mock_gpu.get("tdp", 150)
 
     try:
         ram_score = find_ram_score(ram_type, ram_speed, scanned_ram)
@@ -584,6 +582,7 @@ def run_diagnostic_scan():
         "ram_sticks": ram_sticks,
         "power": power_info,
     })
+    CATALOG_CACHE.clear()
 
     return {
         "success": True,
@@ -857,13 +856,15 @@ def get_quick_upgrades(
         or purpose_clean in ("video editing", "streaming")
     )
 
+    # Keep "No Upgrade Needed" at default baseline on a balanced rig,
+    # but unlock optional next-tier upgrades when budget or constraints increase.
     if btnk in ("none", "unknown", ""):
         if not demanding_workload and budget <= 550:
             return {
                 "success": True,
                 "budget": budget,
                 "no_upgrade_needed": True,
-                "recommendations": []
+                "recommendations": [],
             }
         target_kind = "cpu" if purpose_clean == "video editing" else "gpu"
         min_multiplier = 1.05
@@ -879,6 +880,7 @@ def get_quick_upgrades(
     recs = []
     seen_names = set()
 
+    # 1. Query Neon DB for faster parts within budget
     if get_connection and target_kind in PART_TABLES:
         cfg = PART_TABLES[target_kind]
         try:
@@ -894,7 +896,10 @@ def get_quick_upgrades(
                 rows = conn.execute(
                     f"""SELECT {cfg['name_col']}, {cfg['perf_col']}, price
                         FROM {cfg['table']}
-                        WHERE {cfg['perf_col']} >= %s AND price IS NOT NULL AND price > 0 AND price <= %s{socket_clause}
+                        WHERE {cfg['perf_col']} >= %s
+                          AND price IS NOT NULL
+                          AND price > 0
+                          AND price <= %s{socket_clause}
                         ORDER BY {cfg['perf_col']} DESC LIMIT 3""",
                     params,
                 ).fetchall()
@@ -919,6 +924,7 @@ def get_quick_upgrades(
         except Exception as e:
             print(f"Quick upgrades DB query failed: {e}")
 
+    # 2. Supplement/fallback from HARDWARE_CATALOG if DB has fewer than 3 priced matches
     if len(recs) < 3:
         catalog = get_enriched_catalog(cpu or "", gpu or "")
         for item in sorted(catalog, key=lambda x: x["raw_score"], reverse=True):
@@ -938,7 +944,7 @@ def get_quick_upgrades(
         "success": True,
         "budget": budget,
         "no_upgrade_needed": len(recs) == 0,
-        "recommendations": recs[:3]
+        "recommendations": recs[:3],
     }
 
 
@@ -1171,6 +1177,7 @@ def get_ai_hardware_advice(request: ConsultationRequest):
         "steam_requirements": steam_data,
         "ai_insight": ai_text
     }
+
 
 # --- CHATBOT ROUTE ---
 class ChatRequest(BaseModel):

@@ -41,7 +41,10 @@
   font-weight: 500;
   display: flex;
   align-items: center;
+  justify-content: flex-end;
   gap: 6px;
+  margin-left: auto;
+  text-align: right;
 }
 
 .dot {
@@ -89,6 +92,8 @@
 .rec-header {
   display: flex;
   justify-content: space-between;
+  align-items: flex-start;
+  gap: 10px;
   margin-bottom: 5px;
   font-size: 13px;
   font-weight: 500;
@@ -97,6 +102,12 @@
 .rec-price {
   color: var(--accent-cyan);
   font-weight: bold;
+  flex-shrink: 0;
+}
+
+.view-more:hover {
+  color: var(--accent-cyan);
+  text-decoration: underline;
 }
 
 .value-score {
